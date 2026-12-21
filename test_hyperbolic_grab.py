@@ -137,12 +137,16 @@ class GrabTests(unittest.TestCase):
 
     def test_cost_caps_use_total_for_requested_gpus(self):
         self.assertFalse(hg.matches(B300_IB, self.args("--max-cost-cents-per-hour", "5000")))
-        one = {**B300_IB, "gpuCount": 8, "costPerHourCents": 9000, "totalAvailable": 24}
-        # two 8-GPU units at 9,000 = 18,000/h for 16 GPUs: a 10,000 total cap must refuse it
-        self.assertFalse(hg.matches(one, self.args("--allow-multi-option", "--max-cost-cents-per-hour", "10000")))
-        self.assertTrue(hg.matches(one, self.args("--allow-multi-option", "--max-cost-cents-per-hour", "18000")))
-        self.assertFalse(hg.matches(one, self.args("--allow-multi-option", "--max-cost-cents-per-gpu-hour", "1000")))
-        self.assertTrue(hg.matches(one, self.args("--allow-multi-option", "--max-cost-cents-per-gpu-hour", "1125")))
+        self.assertTrue(hg.matches(B300_IB, self.args("--max-cost-cents-per-hour", "9000")))
+
+    def test_smaller_option_never_matches_under_a_cap(self):
+        """Review: 8 GPUs at 6,000 and 16 at 18,000, cap 15,000: the create (16 GPUs) cannot pick the cheap units."""
+        small = {**B300_IB, "gpuCount": 8, "costPerHourCents": 6000, "totalAvailable": 24}
+        full = {**B300_IB, "costPerHourCents": 18000, "totalAvailable": 24}
+        for caps in (("--max-cost-cents-per-hour", "15000"), ("--max-cost-cents-per-gpu-hour", "1000")):
+            a = self.args("--allow-multi-option", *caps)
+            self.assertEqual((hg.matches(small, a), hg.matches(full, a)), (False, False), caps)
+        self.assertTrue(hg.matches(small, self.args("--allow-multi-option")))   # no cap: allowed
 
     def test_per_gpu_cost_cap(self):
         a = self.args("--max-cost-cents-per-gpu-hour", "1000")
@@ -237,6 +241,85 @@ class GrabTests(unittest.TestCase):
             hg.cmd_grab(self.args())
         self.assertEqual(cm.exception.code, 3)
         self.assertNotIn("creates", Fake.state)
+
+    def test_other_runs_unresolved_attempt_blocks_post(self):
+        """Review: run 2 passed startup; run 1 recorded an attempt (label fx-007) and was interrupted before marking
+        it; the rental is not listed yet. Run 2 must reconcile fx-007, never overwrite the record or POST."""
+        Fake.state["options"] = [B300_IB]
+        Fake.state["on_options"] = lambda s: hg.read_attempt(self.state_dir, "fx") or \
+            hg.record_attempt(self.state_dir, "fx", "fx-007", {"label": "fx-007"})
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
+            hg.cmd_grab(self.args())
+        self.assertEqual(cm.exception.code, 3)
+        self.assertNotIn("creates", Fake.state)
+        self.assertEqual(hg.read_attempt(self.state_dir, "fx")["label"], "fx-007")
+        self.assertEqual(self.outcomes(out.getvalue()), ["unknown"])
+
+    def test_other_runs_unresolved_attempt_adopted_when_it_appears(self):
+        Fake.state["options"] = [B300_IB]
+        r7 = {"rentalId": "r7", "label": "fx-007", "startedAt": "t", "sshEndpoints": [{"host": "h", "port": 22}]}
+
+        def hook(s):
+            if not hg.read_attempt(self.state_dir, "fx"):
+                hg.record_attempt(self.state_dir, "fx", "fx-007", {"label": "fx-007"})
+            else:
+                s["rentals"] = [r7]
+        Fake.state["on_options"] = hook
+        calls = {"n": 0}
+        real = hg.list_active_rentals
+
+        def lagging():   # the pre-POST prefix check runs before fx-007 is listed; the lookup then finds it
+            calls["n"] += 1
+            if calls["n"] == 2:
+                Fake.state["rentals"] = [r7]
+            return real()
+        with mock.patch("hyperbolic_grab.list_active_rentals", lagging):
+            out = self.grab()
+        self.assertNotIn("creates", Fake.state)
+        self.assertEqual(self.outcomes(out), ["adopted", "ready"])
+
+    def test_successful_attempt_blocks_while_active_list_lags(self):
+        """Review: after a successful create the active list may not show the rental yet; no second create."""
+        Fake.state["options"] = [B300_IB]
+        self.grab()
+        self.assertEqual(len(Fake.state["creates"]), 1)
+        Fake.state["rentals"] = []                       # provider list lags
+        with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
+            hg.cmd_grab(self.args("--name-start", "2"))
+        self.assertEqual((cm.exception.code, len(Fake.state["creates"])), (4, 1))
+        self.assertEqual(self.outcomes(out.getvalue()), ["duplicate"])
+
+    def test_successful_attempt_by_other_run_during_polling_blocks(self):
+        Fake.state["options"] = [B300_IB]
+
+        def hook(s):
+            if not hg.read_attempt(self.state_dir, "fx"):
+                hg.record_attempt(self.state_dir, "fx", "fx-009", {})
+                hg.mark_attempt(self.state_dir, "fx", resolved=True, rentalId="r9")
+        Fake.state["on_options"] = hook
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            hg.cmd_grab(self.args())
+        self.assertEqual(cm.exception.code, 4)
+        self.assertNotIn("creates", Fake.state)
+
+    def test_default_state_dir_and_unwritable_dir(self):
+        with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "", "XDG_STATE_HOME": ""}), \
+                mock.patch("hyperbolic_grab.os.geteuid", lambda: 1000):
+            a = hg.parse_args(["grab", "--name", "fx"])
+            self.assertEqual(a.state_dir, os.path.expanduser("~/.local/state/hyperbolic-grab"))
+        with mock.patch("hyperbolic_grab.os.geteuid", lambda: 0), mock.patch.dict(os.environ,
+                                                                                    {"HYPERBOLIC_GRAB_STATE_DIR": ""}):
+            self.assertEqual(hg.parse_args(["grab", "--name", "fx"]).state_dir, "/var/lib/hyperbolic-grab")
+        with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "/x/y"}):
+            self.assertEqual(hg.parse_args(["grab", "--name", "fx"]).state_dir, "/x/y")
+        ro = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, ro, True)
+        os.chmod(ro, 0o500)
+        self.addCleanup(os.chmod, ro, 0o700)
+        if os.geteuid() != 0:
+            with self.assertRaises(SystemExit) as cm:
+                hg.PrefixLock(os.path.join(ro, "sub"), "fx")
+            self.assertIn("--state-dir", str(cm.exception))
 
     def test_invalid_active_envelope_stops_before_create(self):
         Fake.state["options"] = [B300_IB]

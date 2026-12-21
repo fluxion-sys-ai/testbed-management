@@ -20,16 +20,24 @@ Usage:
                        [--max-cost-cents-per-gpu-hour N] [--state-dir D] [--dry-run]
 
 Safety (lessons from lambda_grab.py and review):
-  - One rental at most per name prefix: a per-prefix lock (flock in --state-dir) is held from the final active-rental
-    check through the POST, and that check runs again right before every POST, so overlapping runs cannot both rent.
-  - Each POST is recorded in --state-dir/<name>.attempt before it is sent; a run that finds an unresolved attempt
-    reconciles it by label (adopt, or stop for a human) before it polls. The label <name>-NNN is the idempotency key.
+  - One rental at most per name prefix: a per-prefix lock (flock in --state-dir) is held from the final checks through
+    the POST, and those checks run again right before every POST, so overlapping runs on one host cannot both rent.
+    The checks are (1) the attempt record and (2) the active rentals named <name>-*.
+  - Each POST is recorded in --state-dir/<name>.attempt before it is sent. Before every POST (and at startup) the
+    record decides: an unresolved attempt (from this or another run) is reconciled by its own label (adopt, or stop
+    for a human) and never overwritten; a successful attempt blocks every later create under that prefix until a human
+    removes the record (after terminating the rental), even while the provider's active list does not show it yet;
+    only a refused attempt (4xx) lets the next POST go ahead. The label <name>-NNN is the idempotency key.
+  - --state-dir defaults to $HYPERBOLIC_GRAB_STATE_DIR, else /var/lib/hyperbolic-grab for root (systemd:
+    StateDirectory=hyperbolic-grab), else ~/.local/state/hyperbolic-grab. Runs that share a prefix must share it.
   - A create that fails with a 4xx is a refusal (no capacity, bad input): keep polling. Anything else (3xx: redirects
     are never followed on create, 5xx, timeout, dropped connection, a reply that is not an object with a string
     rentalId) is an UNKNOWN outcome: never POST again; look the label up for 10 min, adopt it if it appears, otherwise
     stop (exit 3) for a human.
   - An active-rentals reply that is not the documented page envelope stops the run before any create.
-  - Caps apply to the total price of the GPUs requested; an option whose price cannot be determined never matches.
+  - Caps apply to the total price of the GPUs requested, read from an option of exactly that size (the create request
+    cannot select smaller units, so under a cap a smaller option never matches); an option whose price cannot be
+    determined never matches.
   - The create request carries the matched option's region, machine type and network type.
   - The API key comes from HYPERBOLIC_API_KEY or --api-key-file, must be one printable token, and never appears in
     output: every error message is redacted and response bodies are cut before they are logged or notified.
@@ -250,6 +258,8 @@ def matches(opt: dict, a) -> bool:
     if avail is None or avail < a.gpu_count:
         return False
     if a.max_cost_cents_per_hour is not None or a.max_cost_cents_per_gpu_hour is not None:
+        if size != a.gpu_count:   # the create cannot pick smaller units, so their price says nothing about it
+            return False
         tc = total_cost(opt, a.gpu_count)
         if tc is None:   # price unknown or not a whole number of options: never spend on it
             return False
@@ -354,12 +364,21 @@ class PrefixLock:
     """flock on <state_dir>/<name>.lock: serializes check-then-create across runs on this host."""
 
     def __init__(self, state_dir: str, name: str):
-        os.makedirs(state_dir, exist_ok=True)
         self.path = os.path.join(state_dir, f"{name}.lock")
         self.fd = None
+        try:
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        except OSError as exc:
+            sys.exit(f"ERROR: cannot create the state directory {state_dir} ({exc.strerror}). Pass --state-dir (or set "
+                     f"HYPERBOLIC_GRAB_STATE_DIR) to a directory this user can write; every run that shares a --name "
+                     f"must use the same one.")
 
     def __enter__(self):
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            sys.exit(f"ERROR: cannot open {self.path} ({exc.strerror}). Pass --state-dir to a directory this user can "
+                     f"write.")
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         return self
 
@@ -368,6 +387,16 @@ class PrefixLock:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
         finally:
             os.close(self.fd)
+
+
+def default_state_dir() -> str:
+    env = os.environ.get("HYPERBOLIC_GRAB_STATE_DIR", "").strip()
+    if env:
+        return env
+    if os.geteuid() == 0:
+        return "/var/lib/hyperbolic-grab"
+    base = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "hyperbolic-grab")
 
 
 def attempt_path(state_dir: str, name: str) -> str:
@@ -441,28 +470,44 @@ def build_body(a, label: str, opt: dict) -> dict:
     return body
 
 
+def check_attempt(a, label: str):
+    """Call with the prefix lock held. Returns None when the record allows a new POST (none, or the last attempt was
+    refused); returns the rental adopted from an unresolved attempt; exits when a successful attempt blocks or the
+    record is unreadable. Never overwrites an unresolved record."""
+    path = attempt_path(a.state_dir, a.name)
+    att = read_attempt(a.state_dir, a.name)
+    if att is None or (att.get("resolved") and att.get("refused")):
+        return None
+    if att.get("corrupt") or not att.get("label"):
+        notify(f"Hyperbolic: unreadable attempt record {path}; stopped for a human (check the console, then remove "
+               f"the file).")
+        outcome("unknown", label)
+        sys.exit(3)
+    if not att.get("resolved"):
+        r = resolve_unknown(att["label"], f"unresolved attempt from {att.get('at')}")   # adopts or exits 3
+        mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
+        return {"rental": r, "label": att["label"]}
+    rid = att.get("rentalId")
+    notify(f"Hyperbolic: an earlier run already rented {att['label']} ({rid}); not renting another under "
+           f"{a.name}-*. After that rental is terminated, remove {path} to rent again.")
+    outcome("duplicate", att["label"], rid)
+    sys.exit(4)
+
+
 def cmd_grab(a) -> None:
     label = f"{a.name}-{a.name_start:03d}"
     with PrefixLock(a.state_dir, a.name):
-        att = read_attempt(a.state_dir, a.name)
-        if att and not att.get("resolved"):
-            if att.get("corrupt") or not att.get("label"):
-                notify(f"Hyperbolic: unreadable attempt record {attempt_path(a.state_dir, a.name)}; stopped for a "
-                       f"human (check the console, then remove the file).")
-                outcome("unknown", label)
-                sys.exit(3)
-            r = resolve_unknown(att["label"], f"unresolved attempt from {att.get('at')}")
-            mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
-    if att and not att.get("resolved"):
-        finish(r, att["label"], "adopted", "from an earlier run's unresolved create")
+        adopted = check_attempt(a, label)
+        if adopted is None:
+            existing = ours(list_active_rentals(), a.name)   # BadReply stops the run here
+            if existing:
+                notify(f"Hyperbolic: an active rental named {a.name}-* already exists ({summarize(existing[0])}); not "
+                       f"renting another. Terminate it or use a different --name.")
+                outcome("duplicate", label_of(existing[0]), existing[0].get("rentalId"))
+                sys.exit(4)
+    if adopted is not None:
+        finish(adopted["rental"], adopted["label"], "adopted", "from an earlier run's unresolved create")
         return
-    with PrefixLock(a.state_dir, a.name):
-        existing = ours(list_active_rentals(), a.name)   # BadReply stops the run here
-        if existing:
-            notify(f"Hyperbolic: an active rental named {a.name}-* already exists ({summarize(existing[0])}); not "
-                   f"renting another. Terminate it or use a different --name.")
-            outcome("duplicate", label_of(existing[0]), existing[0].get("rentalId"))
-            sys.exit(4)
     log(f"polling every {a.poll_interval:.1f} s for {a.gpu_type} x{a.gpu_count} "
         f"({a.rental_type or 'any machine type'}{', RDMA' if a.rdma else ''}{', ' + a.region if a.region else ''})"
         f" as {label}{' [dry-run]' if a.dry_run else ''}")
@@ -487,17 +532,21 @@ def cmd_grab(a) -> None:
             if a.dry_run:
                 log(f"[dry-run] would POST /v2/on-demand/rentals {json.dumps(body)}")
                 return
-            r = rent_guarded(a, body, label)
-            if r is not None:
-                finish(r, label, "rented", describe(best))
+            res = rent_guarded(a, body, label)
+            if res is not None:
+                r, how, used = res
+                finish(r, used, how, describe(best) if how == "rented" else "from another run's unresolved create")
                 return
         time.sleep(max(0.0, a.poll_interval - (time.time() - t0)))
 
 
 def rent_guarded(a, body: dict, label: str):
-    """Under the prefix lock: re-check active rentals, record the attempt, POST once. Returns the rental, None on a
-    refusal or an unreadable pre-check (no POST), or exits."""
+    """Under the prefix lock: re-check the attempt record and the active rentals, record the attempt, POST once.
+    Returns (rental, "rented"|"adopted", label), None on a refusal or an unreadable pre-check (no POST), or exits."""
     with PrefixLock(a.state_dir, a.name):
+        adopted = check_attempt(a, label)   # another run's unresolved or successful attempt: never POST over it
+        if adopted is not None:
+            return adopted["rental"], "adopted", adopted["label"]
         try:
             existing = ours(list_active_rentals(), a.name)
         except Exception as exc:  # noqa: BLE001  guard unreadable: never create blind
@@ -511,9 +560,9 @@ def rent_guarded(a, body: dict, label: str):
         r = rent_once(body, label)
         if r is None:
             mark_attempt(a.state_dir, a.name, resolved=True, refused=True)
-        else:
-            mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
-        return r
+            return None
+        mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
+        return r, "rented", label
 
 
 def rent_once(body: dict, label: str):
@@ -571,11 +620,13 @@ def parse_args(argv=None):
     g.add_argument("--allow-multi-option", action="store_true",
                    help="accept an option smaller than --gpu-count when --gpu-count is a whole multiple of it")
     g.add_argument("--spot-ok", action="store_true", default=False)
-    g.add_argument("--state-dir", default=os.environ.get("HYPERBOLIC_GRAB_STATE_DIR", "/var/lib/hyperbolic-grab"),
-                   help="per-prefix lock and attempt record")
+    g.add_argument("--state-dir", default=None,
+                   help="per-prefix lock and attempt record (default: $HYPERBOLIC_GRAB_STATE_DIR, else "
+                        "/var/lib/hyperbolic-grab for root, else ~/.local/state/hyperbolic-grab)")
     g.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     if a.cmd == "grab":
+        a.state_dir = a.state_dir or default_state_dir()
         if a.gpu_count <= 0 or (a.gpu_count % 8 and (a.rental_type or "bare-metal") == "bare-metal"):
             p.error("--gpu-count must be a positive multiple of 8 for bare metal")
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$", a.name):

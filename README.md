@@ -150,3 +150,37 @@ Run this one-liner on each instance to populate /etc/hosts:
   10.10.1.2  my-experiment-1
   EOF
 ```
+
+## `hyperbolic_grab.py`
+
+Polls Hyperbolic on-demand capacity (API v2) and rents one cluster when a matching option appears. Same safety model
+as `lambda_grab.py`.
+
+```bash
+export HYPERBOLIC_API_KEY=...            # or --api-key-file F (one token; never printed)
+python3 hyperbolic_grab.py options --gpu-type b300          # what is offered now (read-only)
+python3 hyperbolic_grab.py rentals                          # active rentals (read-only)
+python3 hyperbolic_grab.py add-ssh-key --name me --public-key-file ~/.ssh/id_ed25519.pub
+python3 hyperbolic_grab.py grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 \
+    --ssh-key-id 123 --max-cost-cents-per-gpu-hour 1000 --dry-run
+```
+
+- **One rental per `--name` prefix.** The rental is labelled `<name>-NNN`. A lock and an attempt record live in
+  `--state-dir`. The default is `$HYPERBOLIC_GRAB_STATE_DIR`, else `/var/lib/hyperbolic-grab` for root, else
+  `~/.local/state/hyperbolic-grab`. Every run that shares a prefix must share the directory. Under systemd, use
+  `StateDirectory=hyperbolic-grab`.
+- **Before every create:**
+  - an unresolved earlier attempt is looked up by its label and adopted, or the run stops with exit 3;
+  - a successful earlier attempt blocks with exit 4. To rent again, terminate that rental, then remove
+    `<state-dir>/<name>.attempt`;
+  - an active rental named `<name>-*` blocks with exit 4.
+- **Caps** (`--max-cost-cents-per-hour`, `--max-cost-cents-per-gpu-hour`) apply to the total price of
+  `--gpu-count` GPUs, read from an option of exactly that size. Under a cap, smaller options never match, even with
+  `--allow-multi-option`.
+- **Create outcomes:** a 4xx reply is a refusal and polling continues. Anything else that is not a reply with a
+  `rentalId` is an unknown outcome: a redirect, 5xx, timeout or dropped connection. The tool never sends the create
+  again; it looks the label up for 10 minutes, adopts the rental if it appears, and otherwise stops with exit 3.
+- **Pager lines:** each final event prints one line, `OUTCOME <kind> <rentalId|-> <label>`. The kinds are
+  `rented`, `adopted`, `ready`, `terminated`, `not-ready`, `duplicate` and `unknown`.
+
+Tests (offline, loopback fake API): `python3 test_hyperbolic_grab.py`.
