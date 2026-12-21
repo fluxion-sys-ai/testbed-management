@@ -166,9 +166,17 @@ python3 hyperbolic_grab.py grab --gpu-type b300 --gpu-count 16 --rdma --name flu
 ```
 
 - **One rental per `--name` prefix.** The rental is labelled `<name>-NNN`. A lock and an attempt record live in
-  `--state-dir`. The default is `$HYPERBOLIC_GRAB_STATE_DIR`, else `/var/lib/hyperbolic-grab` for root, else
-  `~/.local/state/hyperbolic-grab`. Every run that shares a prefix must share the directory. Under systemd, use
-  `StateDirectory=hyperbolic-grab`.
+  `--state-dir`. The default is `$HYPERBOLIC_GRAB_STATE_DIR`, else systemd's `$STATE_DIRECTORY`, else
+  `/var/lib/hyperbolic-grab` for root, else `~/.local/state/hyperbolic-grab`. Every run that shares a prefix must
+  share the directory. Under systemd (root or a non-root `User=`):
+
+  ```ini
+  [Service]
+  StateDirectory=hyperbolic-grab
+  StateDirectoryMode=0700
+  ExecStart=/usr/bin/python3 -I -u /opt/hyperbolic-grab/hyperbolic_grab.py --api-key-file /etc/hyperbolic.key \
+      grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 --state-dir ${STATE_DIRECTORY}
+  ```
 - **Before every create:**
   - an unresolved earlier attempt is looked up by its label and adopted, or the run stops with exit 3;
   - a successful earlier attempt blocks with exit 4. To rent again, terminate that rental, then remove

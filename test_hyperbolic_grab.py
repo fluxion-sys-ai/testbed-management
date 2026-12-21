@@ -303,13 +303,16 @@ class GrabTests(unittest.TestCase):
         self.assertNotIn("creates", Fake.state)
 
     def test_default_state_dir_and_unwritable_dir(self):
-        with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "", "XDG_STATE_HOME": ""}), \
+        with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "", "XDG_STATE_HOME": "", "STATE_DIRECTORY": ""}), \
                 mock.patch("hyperbolic_grab.os.geteuid", lambda: 1000):
             a = hg.parse_args(["grab", "--name", "fx"])
             self.assertEqual(a.state_dir, os.path.expanduser("~/.local/state/hyperbolic-grab"))
         with mock.patch("hyperbolic_grab.os.geteuid", lambda: 0), mock.patch.dict(os.environ,
-                                                                                    {"HYPERBOLIC_GRAB_STATE_DIR": ""}):
+                                                                                    {"HYPERBOLIC_GRAB_STATE_DIR": "", "STATE_DIRECTORY": ""}):
             self.assertEqual(hg.parse_args(["grab", "--name", "fx"]).state_dir, "/var/lib/hyperbolic-grab")
+        with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "", "STATE_DIRECTORY": "/var/lib/hg:/other"}), \
+                mock.patch("hyperbolic_grab.os.geteuid", lambda: 1000):
+            self.assertEqual(hg.parse_args(["grab", "--name", "fx"]).state_dir, "/var/lib/hg")
         with mock.patch.dict(os.environ, {"HYPERBOLIC_GRAB_STATE_DIR": "/x/y"}):
             self.assertEqual(hg.parse_args(["grab", "--name", "fx"]).state_dir, "/x/y")
         ro = tempfile.mkdtemp()

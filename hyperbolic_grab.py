@@ -28,8 +28,8 @@ Safety (lessons from lambda_grab.py and review):
     for a human) and never overwritten; a successful attempt blocks every later create under that prefix until a human
     removes the record (after terminating the rental), even while the provider's active list does not show it yet;
     only a refused attempt (4xx) lets the next POST go ahead. The label <name>-NNN is the idempotency key.
-  - --state-dir defaults to $HYPERBOLIC_GRAB_STATE_DIR, else /var/lib/hyperbolic-grab for root (systemd:
-    StateDirectory=hyperbolic-grab), else ~/.local/state/hyperbolic-grab. Runs that share a prefix must share it.
+  - --state-dir defaults to $HYPERBOLIC_GRAB_STATE_DIR, else systemd's $STATE_DIRECTORY (StateDirectory=), else
+    /var/lib/hyperbolic-grab for root, else ~/.local/state/hyperbolic-grab. Runs that share a prefix must share it.
   - A create that fails with a 4xx is a refusal (no capacity, bad input): keep polling. Anything else (3xx: redirects
     are never followed on create, 5xx, timeout, dropped connection, a reply that is not an object with a string
     rentalId) is an UNKNOWN outcome: never POST again; look the label up for 10 min, adopt it if it appears, otherwise
@@ -393,6 +393,9 @@ def default_state_dir() -> str:
     env = os.environ.get("HYPERBOLIC_GRAB_STATE_DIR", "").strip()
     if env:
         return env
+    sd = os.environ.get("STATE_DIRECTORY", "").strip().split(":")[0]   # systemd StateDirectory= (first entry)
+    if sd:
+        return sd
     if os.geteuid() == 0:
         return "/var/lib/hyperbolic-grab"
     base = os.environ.get("XDG_STATE_HOME", "").strip() or os.path.expanduser("~/.local/state")
@@ -621,8 +624,9 @@ def parse_args(argv=None):
                    help="accept an option smaller than --gpu-count when --gpu-count is a whole multiple of it")
     g.add_argument("--spot-ok", action="store_true", default=False)
     g.add_argument("--state-dir", default=None,
-                   help="per-prefix lock and attempt record (default: $HYPERBOLIC_GRAB_STATE_DIR, else "
-                        "/var/lib/hyperbolic-grab for root, else ~/.local/state/hyperbolic-grab)")
+                   help="per-prefix lock and attempt record (default: $HYPERBOLIC_GRAB_STATE_DIR, else systemd's "
+                        "$STATE_DIRECTORY, else /var/lib/hyperbolic-grab for root, else "
+                        "~/.local/state/hyperbolic-grab)")
     g.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
     if a.cmd == "grab":
