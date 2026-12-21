@@ -3,13 +3,13 @@
 hyperbolic_grab.py — poll Hyperbolic on-demand GPU capacity and rent when a matching option appears.
 
 Modelled on lambda_grab.py (same safety rules). Hyperbolic API v2: https://hyperbolic.ai/docs/api-reference
-    GET  /v2/on-demand/rental-options      options with gpuType, gpuCount, machineType, connectionType,
-                                           ethernetVariant, totalAvailable, nodes[], region, costPerHourCents
+    GET  /v2/on-demand/rental-options      options; live data (12-21): each option is a whole cluster size
+                                           (gpuCount = total GPUs, nodes[] = one node's shape, totalAvailable = the
+                                           region's free GPUs, costPerHourCents = the whole option per hour)
     POST /v2/on-demand/rentals             rentalType, gpuCount, gpuType, networkType, region, label, sshPublicKeyIds
-    GET  /v2/on-demand/rentals/active      page of rentals (items[]): rentalId, label, nodes, networkInterfaces,
-                                           sshEndpoints, startedAt, terminatedAt
+    GET  /v2/on-demand/rentals/active      {items[], total, page, pageSize, totalPages}
     POST /v2/on-demand/rentals/terminate   {"rentalId": ...}
-    POST /v2/ssh-keys                      {"name": ..., "publicKey": ...} -> {"id": ...}
+    GET|POST /v2/ssh-keys                  {"name": ..., "publicKey": ...} -> {"id": ...}
 
 Usage:
     hyperbolic_grab.py options [--gpu-type b300]                 # what is offered now (read-only)
@@ -17,24 +17,33 @@ Usage:
     hyperbolic_grab.py add-ssh-key --name N --public-key-file F  # register a public key, print its id
     hyperbolic_grab.py grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 [--rental-type bare-metal]
                        [--region R] [--ssh-key-id ID ...] [--poll-interval 5] [--max-cost-cents-per-hour N]
-                       [--max-cost-cents-per-gpu-hour N] [--dry-run]
+                       [--max-cost-cents-per-gpu-hour N] [--state-dir D] [--dry-run]
 
-Safety (lessons from lambda_grab.py):
-  - One rental at most per run, named <name>-NNN (the label is the idempotency key: the API has none).
-  - Before renting, active rentals are reconciled by label; an existing <name>-* rental stops the run (no second one).
-  - A create that fails with a 4xx is a refusal (no capacity, bad input): keep polling. Anything else (5xx, timeout,
-    dropped connection, unreadable reply) is an UNKNOWN outcome: never POST again; look the label up for 10 min, adopt
-    it if it appears, otherwise stop (exit 3) for a human to check the console.
-  - Fixed poll cadence (request time included). The API key is read from HYPERBOLIC_API_KEY or --api-key-file and
-    never printed.
+Safety (lessons from lambda_grab.py and review):
+  - One rental at most per name prefix: a per-prefix lock (flock in --state-dir) is held from the final active-rental
+    check through the POST, and that check runs again right before every POST, so overlapping runs cannot both rent.
+  - Each POST is recorded in --state-dir/<name>.attempt before it is sent; a run that finds an unresolved attempt
+    reconciles it by label (adopt, or stop for a human) before it polls. The label <name>-NNN is the idempotency key.
+  - A create that fails with a 4xx is a refusal (no capacity, bad input): keep polling. Anything else (3xx: redirects
+    are never followed on create, 5xx, timeout, dropped connection, a reply that is not an object with a string
+    rentalId) is an UNKNOWN outcome: never POST again; look the label up for 10 min, adopt it if it appears, otherwise
+    stop (exit 3) for a human.
+  - An active-rentals reply that is not the documented page envelope stops the run before any create.
+  - Caps apply to the total price of the GPUs requested; an option whose price cannot be determined never matches.
+  - The create request carries the matched option's region, machine type and network type.
+  - The API key comes from HYPERBOLIC_API_KEY or --api-key-file, must be one printable token, and never appears in
+    output: every error message is redacted and response bodies are cut before they are logged or notified.
 
 Notifications: SLACK_WEBHOOK_URL (optional) gets a message when a rental is created, adopted or stopped.
 """
 
 import argparse
+import errno
+import fcntl
 import json
 import math
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -45,22 +54,36 @@ BASE_URL = os.environ.get("HYPERBOLIC_BASE_URL", "https://api.hyperbolic.ai")
 RECONCILE_SECONDS = 600
 UA = "fluxion-hyperbolic-grab/1.0"
 _KEY = {"value": None}
+_KEY_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{16,512}$")
 
 
 class ApiHTTPError(RuntimeError):
-    """The API answered with an HTTP error status: the request was received and refused."""
+    """The API answered with an HTTP status: the request was received and answered."""
 
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
 
 
+class BadReply(RuntimeError):
+    """A reply that does not have the documented shape."""
+
+
 def _ts() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def redact(text) -> str:
+    s = str(text)
+    k = _KEY["value"]
+    if k:
+        s = s.replace(k, "<redacted>")
+    s = re.sub(r"(?i)(bearer\s+)[^\s\"',}]+", r"\1<redacted>", s)
+    return s[:300]
+
+
 def log(msg: str) -> None:
-    print(f"[{_ts()}] {msg}", flush=True)
+    print(f"[{_ts()}] {redact(msg) if _KEY['value'] else msg}", flush=True)
 
 
 def load_api_key(path: str | None) -> str:
@@ -70,47 +93,82 @@ def load_api_key(path: str | None) -> str:
             key = f.read().strip()
     if not key:
         sys.exit("ERROR: no API key (set HYPERBOLIC_API_KEY or pass --api-key-file).")
+    if not _KEY_RE.match(key):
+        sys.exit("ERROR: the API key is not a single printable token (check the file; it is not shown).")
     return key
 
 
-def _request(method: str, path: str, body: dict | None = None, auth: bool = True, timeout: float = 30):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None   # urllib then raises HTTPError(code): a 3xx on create is an unknown outcome
+
+
+_OPEN_NOREDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
+def _request(method: str, path: str, body: dict | None = None, auth: bool = True, timeout: float = 30,
+             follow_redirects: bool = True):
     headers = {"User-Agent": UA, "Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
     if auth:
         headers["Authorization"] = "Bearer " + _KEY["value"]
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
+        opener = urllib.request.urlopen if follow_redirects else _OPEN_NOREDIRECT.open
+        with opener(req, timeout=timeout) as resp:
             raw = resp.read()
-            return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
-        text = exc.read().decode(errors="replace")[:500]
-        raise ApiHTTPError(exc.code, f"HTTP {exc.code} {method} {path}: {text}") from exc
+        try:
+            text = exc.read().decode(errors="replace")
+        except Exception:  # noqa: BLE001
+            text = ""
+        raise ApiHTTPError(exc.code, redact(f"HTTP {exc.code} {method} {path}: {text[:200]}")) from None
+    except Exception as exc:  # noqa: BLE001  transport errors: keep the class, never the raw text
+        raise RuntimeError(redact(f"{type(exc).__name__} on {method} {path}: {exc}")) from None
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        raise BadReply(f"{method} {path}: reply is not JSON") from None
 
 
 def list_options() -> list[dict]:
     d = _request("GET", "/v2/on-demand/rental-options")
-    return d if isinstance(d, list) else d.get("items", d.get("data", []))
+    if not isinstance(d, list) or not all(isinstance(o, dict) for o in d):
+        raise BadReply("rental-options reply is not a list of objects")
+    return d
 
 
 def list_active_rentals() -> list[dict]:
+    """All active rentals. Raises BadReply unless every page is the documented envelope."""
     out, page = [], 1
     while True:
         d = _request("GET", f"/v2/on-demand/rentals/active?page={page}&pageSize=100")
-        items = d.get("items", []) if isinstance(d, dict) else d
-        out.extend(items)
-        if not isinstance(d, dict) or page >= int(d.get("totalPages") or 1):
+        if not isinstance(d, dict) or not isinstance(d.get("items"), list) \
+                or not isinstance(d.get("totalPages"), int) or isinstance(d.get("totalPages"), bool) \
+                or not all(isinstance(r, dict) for r in d["items"]):
+            raise BadReply("rentals/active reply is not {items: [...], totalPages: int}")
+        out.extend(d["items"])
+        if page >= d["totalPages"]:
             return out
         page += 1
+        if page > 1000:
+            raise BadReply("rentals/active paging did not end")
 
 
-def create_rental(body: dict) -> dict:
-    return _request("POST", "/v2/on-demand/rentals", body)
+def create_rental(body: dict):
+    return _request("POST", "/v2/on-demand/rentals", body, follow_redirects=False)
+
+
+def outcome(kind: str, label: str, rental_id=None) -> None:
+    """One machine-readable line per terminal event, for pagers: OUTCOME <kind> <rentalId|-> <label>.
+    kinds: rented, adopted, ready, terminated, not-ready, duplicate, unknown."""
+    print(f"OUTCOME {kind} {rental_id or '-'} {label}", flush=True)
 
 
 def notify(message: str) -> None:
+    message = redact(message) if _KEY["value"] else message
     log("NOTIFY: " + message)
     hook = os.environ.get("SLACK_WEBHOOK_URL", "").strip()
     if hook:
@@ -119,36 +177,59 @@ def notify(message: str) -> None:
                                          headers={"Content-Type": "application/json"}, method="POST")
             urllib.request.urlopen(req, timeout=10)
         except Exception as exc:  # noqa: BLE001
-            log(f"Slack notification failed: {exc}")
+            log(f"Slack notification failed: {type(exc).__name__}")
 
 
 # ---------------------------------------------------------------------------
 # Matching
 # ---------------------------------------------------------------------------
 
+def _num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) and v >= 0 else None
+
+
 def valid_cost(opt: dict):
     """costPerHourCents as a finite number >= 0, or None."""
-    c = opt.get("costPerHourCents")
-    if isinstance(c, bool) or not isinstance(c, (int, float)):
+    return _num(opt.get("costPerHourCents"))
+
+
+def option_size(opt: dict):
+    """The option's total GPUs as a positive int, or None."""
+    g = opt.get("gpuCount")
+    return g if isinstance(g, int) and not isinstance(g, bool) and g > 0 else None
+
+
+def total_cost(opt: dict, gpu_count: int):
+    """Price per hour of gpu_count GPUs from this option, or None if it cannot be determined. The option's price
+    covers option_size GPUs; a request larger than one option must be a whole multiple of it."""
+    c, g = valid_cost(opt), option_size(opt)
+    if c is None or g is None or gpu_count % g:
         return None
-    c = float(c)
-    return c if math.isfinite(c) and c >= 0 else None
+    return c * (gpu_count // g)
+
+
+def network_type(opt: dict):
+    """The create request's networkType for this option, or None if the request cannot express it."""
+    if opt.get("connectionType") == "infiniband":
+        return "infiniband"
+    if opt.get("connectionType") == "ethernet":
+        return "ethernet"
+    return None
 
 
 def is_rdma(opt: dict) -> bool:
     return opt.get("connectionType") == "infiniband" or opt.get("ethernetVariant") == "rocev2"
 
 
-def option_gpus(opt: dict) -> int:
-    nodes = opt.get("nodes") or []
-    per_nodes = sum(int(n.get("gpuCount") or 0) for n in nodes)
-    return max(int(opt.get("gpuCount") or 0), per_nodes)
-
-
 def matches(opt: dict, a) -> bool:
-    if not opt.get("enabled", True):
+    if opt.get("enabled") is not True:
         return False
     if opt.get("gpuType") != a.gpu_type:
+        return False
+    if opt.get("machineType") not in ("bare-metal", "virtual-machine"):
         return False
     if a.rental_type and opt.get("machineType") != a.rental_type:
         return False
@@ -156,30 +237,37 @@ def matches(opt: dict, a) -> bool:
         return False
     if a.rdma and not is_rdma(opt):
         return False
-    if a.max_cost_cents_per_hour is not None or a.max_cost_cents_per_gpu_hour is not None:
-        cost = valid_cost(opt)
-        if cost is None:            # absent, non-numeric, non-finite or negative price: never spend on it
-            return False
-        if a.max_cost_cents_per_hour is not None and cost > a.max_cost_cents_per_hour:
-            return False
-        if a.max_cost_cents_per_gpu_hour is not None:
-            g = opt.get("gpuCount")
-            if not isinstance(g, int) or isinstance(g, bool) or g <= 0 or cost / g > a.max_cost_cents_per_gpu_hour:
-                return False
+    if network_type(opt) is None:
+        return False
     if a.spot_ok is False and opt.get("spotOnly"):
         return False
-    # Capacity: the option must offer at least the requested GPUs now. totalAvailable is the quantity the API says is
-    # free; nodes[] describes the machine shape. Both must cover the request.
-    avail = int(opt.get("totalAvailable") or 0)
-    return avail >= a.gpu_count and (a.gpu_count <= option_gpus(opt) or a.allow_multi_option)
+    size = option_size(opt)
+    if size is None:
+        return False
+    if size != a.gpu_count and not (a.allow_multi_option and size < a.gpu_count and a.gpu_count % size == 0):
+        return False
+    avail = _num(opt.get("totalAvailable"))
+    if avail is None or avail < a.gpu_count:
+        return False
+    if a.max_cost_cents_per_hour is not None or a.max_cost_cents_per_gpu_hour is not None:
+        tc = total_cost(opt, a.gpu_count)
+        if tc is None:   # price unknown or not a whole number of options: never spend on it
+            return False
+        if a.max_cost_cents_per_hour is not None and tc > a.max_cost_cents_per_hour:
+            return False
+        if a.max_cost_cents_per_gpu_hour is not None and tc / a.gpu_count > a.max_cost_cents_per_gpu_hour:
+            return False
+    return True
 
 
 def describe(opt: dict) -> str:
     nodes = opt.get("nodes") or []
+    c = valid_cost(opt)
     return (f"{opt.get('machineType')} {opt.get('region')} {opt.get('gpuType')} x{opt.get('gpuCount')} "
-            f"nodes={len(nodes)}({','.join(str(n.get('gpuCount')) for n in nodes)}) "
+            f"nodes={len(nodes)}({','.join(str(n.get('gpuCount')) for n in nodes if isinstance(n, dict))}) "
             f"net={opt.get('connectionType')}/{opt.get('ethernetVariant') or '-'} avail={opt.get('totalAvailable')} "
-            f"${float(opt.get('costPerHourCents') or 0) / 100:.2f}/h enabled={opt.get('enabled')} spotOnly={opt.get('spotOnly')}")
+            f"{'$%.2f/h' % (c / 100) if c is not None else 'price?'} enabled={opt.get('enabled')} "
+            f"spotOnly={opt.get('spotOnly')}")
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +283,7 @@ def ours(rentals: list[dict], name: str) -> list[dict]:
 
 
 def resolve_unknown(label: str, why) -> dict:
-    log(f"create of {label}: outcome unknown ({why}); not sending it again; looking it up by label")
+    log(f"create of {label}: outcome unknown ({redact(why)}); not sending it again; looking it up by label")
     deadline = time.time() + RECONCILE_SECONDS
     while True:
         try:
@@ -204,41 +292,117 @@ def resolve_unknown(label: str, why) -> dict:
                 log(f"{label} exists ({hit[0].get('rentalId')}): adopting it")
                 return hit[0]
         except Exception as exc:  # noqa: BLE001
-            log(f"lookup of {label} failed (will retry): {exc}")
+            log(f"lookup of {label} failed (will retry): {redact(exc)}")
         if time.time() >= deadline:
             break
         time.sleep(15)
-    notify(f"Hyperbolic: create of {label} has an unknown outcome ({why}) and it never appeared in active rentals. "
-           f"Stopped without retrying: check the Hyperbolic console.")
+    notify(f"Hyperbolic: create of {label} has an unknown outcome ({redact(why)}) and it never appeared in active "
+           f"rentals. Stopped without retrying: check the Hyperbolic console.")
+    outcome("unknown", label)
     sys.exit(3)
 
 
 def wait_ready(rental_id: str, poll: float = 15, timeout: float = 3600) -> dict:
     """Wait for startedAt and SSH endpoints. Only polls; never creates again."""
     deadline = time.time() + timeout
-    last = {}
+    last = {"rentalId": rental_id}
     while time.time() < deadline:
         try:
             for r in list_active_rentals():
                 if r.get("rentalId") == rental_id:
                     last = r
-                    if r.get("terminatedAt"):
-                        return r
-                    if r.get("startedAt") and r.get("sshEndpoints"):
+                    if r.get("terminatedAt") or (r.get("startedAt") and r.get("sshEndpoints")):
                         return r
         except Exception as exc:  # noqa: BLE001
-            log(f"status check failed (will retry, no new create): {exc}")
+            log(f"status check failed (will retry, no new create): {redact(exc)}")
         time.sleep(poll)
     log(f"{rental_id} not ready after {timeout:.0f} s; returning its last state")
     return last
 
 
+def finish(r: dict, label: str, how: str, detail: str) -> None:
+    """After a rental exists (rented now, or adopted): notify, wait for it, and emit exactly one final outcome."""
+    rid = r.get("rentalId")
+    notify(f"Hyperbolic: {how} {label} ({rid}): {detail}. Waiting for it to start.")
+    outcome(how, label, rid)
+    ready = wait_ready(rid)
+    if ready.get("terminatedAt"):
+        notify(f"Hyperbolic: {label} ({rid}) TERMINATED before it was usable: {ready.get('terminationReason')}")
+        outcome("terminated", label, rid)
+    elif ready.get("startedAt") and ready.get("sshEndpoints"):
+        notify(f"Hyperbolic: ready {summarize(ready)}")
+        outcome("ready", label, rid)
+    else:
+        notify(f"Hyperbolic: {label} ({rid}) not ready after 60 min: {summarize(ready)}")
+        outcome("not-ready", label, rid)
+
+
 def summarize(r: dict) -> str:
-    eps = ", ".join(f"{e.get('user')}@{e.get('host')}:{e.get('port')}" for e in r.get("sshEndpoints") or [])
-    priv = ", ".join(str(n.get("privateIp")) for n in r.get("networkInterfaces") or [])
+    eps = ", ".join(f"{e.get('user')}@{e.get('host')}:{e.get('port')}" for e in r.get("sshEndpoints") or []
+                    if isinstance(e, dict))
+    priv = ", ".join(str(n.get("privateIp")) for n in r.get("networkInterfaces") or [] if isinstance(n, dict))
     return (f"{r.get('rentalId')} label={label_of(r)} {r.get('rentalType')} {r.get('region')} {r.get('gpuType')} "
             f"x{r.get('gpuCount')} net={r.get('connectionType')}/{r.get('ethernetVariant') or '-'} "
             f"ssh=[{eps}] private=[{priv}] started={r.get('startedAt')} terminated={r.get('terminatedAt')}")
+
+
+# ---------------------------------------------------------------------------
+# Per-prefix lock and attempt record
+# ---------------------------------------------------------------------------
+
+class PrefixLock:
+    """flock on <state_dir>/<name>.lock: serializes check-then-create across runs on this host."""
+
+    def __init__(self, state_dir: str, name: str):
+        os.makedirs(state_dir, exist_ok=True)
+        self.path = os.path.join(state_dir, f"{name}.lock")
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+
+
+def attempt_path(state_dir: str, name: str) -> str:
+    return os.path.join(state_dir, f"{name}.attempt")
+
+
+def record_attempt(state_dir: str, name: str, label: str, body: dict) -> None:
+    p = attempt_path(state_dir, name)
+    tmp = p + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"label": label, "body": body, "at": _ts()}, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+
+
+def read_attempt(state_dir: str, name: str):
+    try:
+        with open(attempt_path(state_dir, name)) as f:
+            return json.load(f)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None
+        raise
+    except ValueError:
+        return {"label": None, "corrupt": True}
+
+
+def mark_attempt(state_dir: str, name: str, **fields) -> None:
+    cur = read_attempt(state_dir, name) or {}
+    cur.update(fields)
+    p = attempt_path(state_dir, name)
+    with open(p + ".tmp", "w") as f:
+        json.dump(cur, f)
+    os.replace(p + ".tmp", p)
 
 
 # ---------------------------------------------------------------------------
@@ -264,25 +428,44 @@ def cmd_add_ssh_key(a) -> None:
     with open(a.public_key_file) as f:
         pub = f.read().strip()
     d = _request("POST", "/v2/ssh-keys", {"name": a.name, "publicKey": pub})
+    if not isinstance(d, dict):
+        raise BadReply("ssh-keys reply is not an object")
     print(f"ssh key id {d.get('id')} name {d.get('name', a.name)}")
+
+
+def build_body(a, label: str, opt: dict) -> dict:
+    body = {"rentalType": opt["machineType"], "gpuCount": a.gpu_count, "gpuType": a.gpu_type, "label": label,
+            "termType": "on-demand", "region": opt.get("region"), "networkType": network_type(opt)}
+    if a.ssh_key_id:
+        body["sshPublicKeyIds"] = a.ssh_key_id
+    return body
 
 
 def cmd_grab(a) -> None:
     label = f"{a.name}-{a.name_start:03d}"
-    existing = ours(list_active_rentals(), a.name)
-    if existing:
-        notify(f"Hyperbolic: an active rental named {a.name}-* already exists ({summarize(existing[0])}); not renting "
-               f"another. Terminate it or use a different --name.")
-        sys.exit(4)
-    body = {"rentalType": a.rental_type or "bare-metal", "gpuCount": a.gpu_count, "gpuType": a.gpu_type,
-            "label": label, "termType": "on-demand"}
-    if body["rentalType"] == "bare-metal":
-        body["networkType"] = "infiniband"
-    if a.ssh_key_id:
-        body["sshPublicKeyIds"] = a.ssh_key_id
+    with PrefixLock(a.state_dir, a.name):
+        att = read_attempt(a.state_dir, a.name)
+        if att and not att.get("resolved"):
+            if att.get("corrupt") or not att.get("label"):
+                notify(f"Hyperbolic: unreadable attempt record {attempt_path(a.state_dir, a.name)}; stopped for a "
+                       f"human (check the console, then remove the file).")
+                outcome("unknown", label)
+                sys.exit(3)
+            r = resolve_unknown(att["label"], f"unresolved attempt from {att.get('at')}")
+            mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
+    if att and not att.get("resolved"):
+        finish(r, att["label"], "adopted", "from an earlier run's unresolved create")
+        return
+    with PrefixLock(a.state_dir, a.name):
+        existing = ours(list_active_rentals(), a.name)   # BadReply stops the run here
+        if existing:
+            notify(f"Hyperbolic: an active rental named {a.name}-* already exists ({summarize(existing[0])}); not "
+                   f"renting another. Terminate it or use a different --name.")
+            outcome("duplicate", label_of(existing[0]), existing[0].get("rentalId"))
+            sys.exit(4)
     log(f"polling every {a.poll_interval:.1f} s for {a.gpu_type} x{a.gpu_count} "
-        f"({body['rentalType']}{', RDMA' if a.rdma else ''}{', ' + a.region if a.region else ''}) as {label}"
-        f"{' [dry-run]' if a.dry_run else ''}")
+        f"({a.rental_type or 'any machine type'}{', RDMA' if a.rdma else ''}{', ' + a.region if a.region else ''})"
+        f" as {label}{' [dry-run]' if a.dry_run else ''}")
     n = 0
     while True:
         t0 = time.time()
@@ -294,40 +477,54 @@ def cmd_grab(a) -> None:
             if n == 1 or n % max(1, int(300 / a.poll_interval)) == 0:
                 log(f"poll {n}: {len(opts)} options, {len(cand)} match")
             if cand:
-                best = min(cand, key=lambda o: valid_cost(o) if valid_cost(o) is not None else float("inf"))
+                best = min(cand, key=lambda o: total_cost(o, a.gpu_count)
+                           if total_cost(o, a.gpu_count) is not None else float("inf"))
         except Exception as exc:  # noqa: BLE001  quote polling only: nothing has been sent yet
-            log(f"poll {n} failed (will retry): {exc}")
+            log(f"poll {n} failed (will retry): {redact(exc)}")
         if best is not None:
-            body["region"] = best.get("region")
-            if best.get("machineType") == "virtual-machine":
-                body["rentalType"] = "virtual-machine"
-                body.pop("networkType", None)
-            else:
-                body["rentalType"] = "bare-metal"
-                body["networkType"] = "infiniband"
+            body = build_body(a, label, best)
             log(f"match: {describe(best)}")
             if a.dry_run:
                 log(f"[dry-run] would POST /v2/on-demand/rentals {json.dumps(body)}")
                 return
-            r = rent_once(body, label)          # returns a rental dict, None on a definite refusal, or exits
+            r = rent_guarded(a, body, label)
             if r is not None:
-                rid = r.get("rentalId")
-                notify(f"Hyperbolic: rented {label} ({rid}): {describe(best)}. Waiting for it to start.")
-                ready = wait_ready(rid)
-                notify(f"Hyperbolic: {summarize(ready)}")
+                finish(r, label, "rented", describe(best))
                 return
         time.sleep(max(0.0, a.poll_interval - (time.time() - t0)))
 
 
+def rent_guarded(a, body: dict, label: str):
+    """Under the prefix lock: re-check active rentals, record the attempt, POST once. Returns the rental, None on a
+    refusal or an unreadable pre-check (no POST), or exits."""
+    with PrefixLock(a.state_dir, a.name):
+        try:
+            existing = ours(list_active_rentals(), a.name)
+        except Exception as exc:  # noqa: BLE001  guard unreadable: never create blind
+            log(f"pre-create check failed, not creating this round: {redact(exc)}")
+            return None
+        if existing:
+            notify(f"Hyperbolic: {summarize(existing[0])} appeared while polling (another run?); not renting another.")
+            outcome("duplicate", label_of(existing[0]), existing[0].get("rentalId"))
+            sys.exit(4)
+        record_attempt(a.state_dir, a.name, label, body)
+        r = rent_once(body, label)
+        if r is None:
+            mark_attempt(a.state_dir, a.name, resolved=True, refused=True)
+        else:
+            mark_attempt(a.state_dir, a.name, resolved=True, rentalId=r.get("rentalId"))
+        return r
+
+
 def rent_once(body: dict, label: str):
-    """POST once. A 4xx is a refusal (None: keep polling). Anything else that is not a dict with a rentalId (5xx,
-    timeout, dropped connection, unparseable JSON, null, a list, an object without rentalId) is an unknown outcome:
-    never POST again; reconcile by label (adopt or exit 3)."""
+    """POST once. A 4xx is a refusal (None: keep polling). Anything else that is not an object with a string
+    rentalId (3xx, 5xx, timeout, dropped connection, unparseable JSON, null, a list, no rentalId) is an unknown
+    outcome: never POST again; reconcile by label (adopt or exit 3)."""
     try:
         r = create_rental(body)
     except ApiHTTPError as exc:
         if 400 <= exc.code < 500:
-            log(f"create refused ({exc}); keep polling")
+            log(f"create refused ({redact(exc)}); keep polling")
             return None
         return resolve_unknown(label, exc)
     except Exception as exc:  # noqa: BLE001
@@ -369,27 +566,31 @@ def parse_args(argv=None):
     g.add_argument("--name-start", type=int, default=1)
     g.add_argument("--ssh-key-id", type=int, action="append")
     g.add_argument("--poll-interval", type=float, default=5.0)
-    g.add_argument("--max-cost-cents-per-hour", type=_cap, help="cap on the whole option's costPerHourCents")
-    g.add_argument("--max-cost-cents-per-gpu-hour", type=_cap, help="cap on costPerHourCents / gpuCount")
+    g.add_argument("--max-cost-cents-per-hour", type=_cap, help="cap on the total price of --gpu-count GPUs")
+    g.add_argument("--max-cost-cents-per-gpu-hour", type=_cap, help="cap on that total / --gpu-count")
     g.add_argument("--allow-multi-option", action="store_true",
-                   help="accept an option whose single shape is smaller than --gpu-count if totalAvailable covers it")
+                   help="accept an option smaller than --gpu-count when --gpu-count is a whole multiple of it")
     g.add_argument("--spot-ok", action="store_true", default=False)
+    g.add_argument("--state-dir", default=os.environ.get("HYPERBOLIC_GRAB_STATE_DIR", "/var/lib/hyperbolic-grab"),
+                   help="per-prefix lock and attempt record")
     g.add_argument("--dry-run", action="store_true")
     a = p.parse_args(argv)
-    if a.cmd == "grab" and a.gpu_count % 8 and (a.rental_type or "bare-metal") == "bare-metal":
-        p.error("--gpu-count must be a multiple of 8 for bare metal")
+    if a.cmd == "grab":
+        if a.gpu_count <= 0 or (a.gpu_count % 8 and (a.rental_type or "bare-metal") == "bare-metal"):
+            p.error("--gpu-count must be a positive multiple of 8 for bare metal")
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,60}$", a.name):
+            p.error("--name: letters, digits, '_', '.', '-' only")
     return a
 
 
 def main(argv=None) -> None:
     a = parse_args(argv)
-    if a.cmd != "options":
+    try:
         _KEY["value"] = load_api_key(a.api_key_file)
-    else:
-        try:
-            _KEY["value"] = load_api_key(a.api_key_file)
-        except SystemExit:
-            _KEY["value"] = ""
+    except SystemExit:
+        if a.cmd != "options":
+            raise
+        _KEY["value"] = ""
     {"options": cmd_options, "rentals": cmd_rentals, "add-ssh-key": cmd_add_ssh_key, "grab": cmd_grab}[a.cmd](a)
 
 
