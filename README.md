@@ -170,12 +170,18 @@ python3 hyperbolic_grab.py grab --gpu-type b300 --gpu-count 16 --rdma --name flu
   `/var/lib/hyperbolic-grab` for root, else `~/.local/state/hyperbolic-grab`. Every run that shares a prefix must
   share the directory. Under systemd (root or a non-root `User=`):
 
+  **This unit is a live rental loop: it rents (and starts billing) the first match.** Keep a spend cap in
+  `ExecStart` and use `Restart=no` so a stopped run is looked at before it polls again.
+
   ```ini
   [Service]
+  Restart=no
   StateDirectory=hyperbolic-grab
   StateDirectoryMode=0700
+  # LIVE: rents one 16-GPU B300 RDMA cluster at <= $10/GPU-hour (1000 cents) when offered
   ExecStart=/usr/bin/python3 -I -u /opt/hyperbolic-grab/hyperbolic_grab.py --api-key-file /etc/hyperbolic.key \
-      grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 --state-dir ${STATE_DIRECTORY}
+      grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 --ssh-key-id 123 \
+      --max-cost-cents-per-gpu-hour 1000 --state-dir ${STATE_DIRECTORY}
   ```
 - **Before every create:**
   - an unresolved earlier attempt is looked up by its label and adopted, or the run stops with exit 3;
