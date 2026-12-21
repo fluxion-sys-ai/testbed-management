@@ -153,6 +153,13 @@ class GrabTests(unittest.TestCase):
             hg.cmd_grab(self.args())
         self.assertEqual(len(posts), 1)
 
+    def test_non_finite_or_negative_caps_rejected_at_parse(self):
+        for flag in ("--max-cost-cents-per-hour", "--max-cost-cents-per-gpu-hour"):
+            for bad in ("nan", "NaN", "inf", "-inf", "-1", "abc"):
+                with self.assertRaises(SystemExit, msg=f"{flag} {bad}"):
+                    hg.parse_args(["grab", "--name", "fx", flag, bad])
+            self.assertEqual(getattr(hg.parse_args(["grab", "--name", "fx", flag, "0"]), flag[2:].replace("-", "_")), 0.0)
+
     def test_bare_metal_gpu_count_multiple_of_8(self):
         with self.assertRaises(SystemExit):
             hg.parse_args(["grab", "--name", "fx", "--gpu-count", "12"])

@@ -337,6 +337,17 @@ def rent_once(body: dict, label: str):
     return r
 
 
+def _cap(text: str) -> float:
+    """A spend cap: a finite number >= 0 (rejects nan, inf, negatives) before any API call."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {text!r}")
+    return v
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--api-key-file", default=os.environ.get("HYPERBOLIC_API_KEY_FILE"))
@@ -358,8 +369,8 @@ def parse_args(argv=None):
     g.add_argument("--name-start", type=int, default=1)
     g.add_argument("--ssh-key-id", type=int, action="append")
     g.add_argument("--poll-interval", type=float, default=5.0)
-    g.add_argument("--max-cost-cents-per-hour", type=float, help="cap on the whole option's costPerHourCents")
-    g.add_argument("--max-cost-cents-per-gpu-hour", type=float, help="cap on costPerHourCents / gpuCount")
+    g.add_argument("--max-cost-cents-per-hour", type=_cap, help="cap on the whole option's costPerHourCents")
+    g.add_argument("--max-cost-cents-per-gpu-hour", type=_cap, help="cap on costPerHourCents / gpuCount")
     g.add_argument("--allow-multi-option", action="store_true",
                    help="accept an option whose single shape is smaller than --gpu-count if totalAvailable covers it")
     g.add_argument("--spot-ok", action="store_true", default=False)
