@@ -16,7 +16,8 @@ Usage:
     hyperbolic_grab.py rentals                                   # active rentals (read-only)
     hyperbolic_grab.py add-ssh-key --name N --public-key-file F  # register a public key, print its id
     hyperbolic_grab.py grab --gpu-type b300 --gpu-count 16 --rdma --name fluxion-b300 [--rental-type bare-metal]
-                       [--region R] [--ssh-key-id ID ...] [--poll-interval 5] [--max-cost-cents-per-hour N] [--dry-run]
+                       [--region R] [--ssh-key-id ID ...] [--poll-interval 5] [--max-cost-cents-per-hour N]
+                       [--max-cost-cents-per-gpu-hour N] [--dry-run]
 
 Safety (lessons from lambda_grab.py):
   - One rental at most per run, named <name>-NNN (the label is the idempotency key: the API has none).
@@ -147,6 +148,10 @@ def matches(opt: dict, a) -> bool:
         return False
     if a.max_cost_cents_per_hour is not None and float(opt.get("costPerHourCents") or 0) > a.max_cost_cents_per_hour:
         return False
+    if a.max_cost_cents_per_gpu_hour is not None:
+        g = int(opt.get("gpuCount") or 0)
+        if g <= 0 or float(opt.get("costPerHourCents") or 0) / g > a.max_cost_cents_per_gpu_hour:
+            return False
     if a.spot_ok is False and opt.get("spotOnly"):
         return False
     # Capacity: the option must offer at least the requested GPUs now. totalAvailable is the quantity the API says is
@@ -328,7 +333,8 @@ def parse_args(argv=None):
     g.add_argument("--name-start", type=int, default=1)
     g.add_argument("--ssh-key-id", type=int, action="append")
     g.add_argument("--poll-interval", type=float, default=5.0)
-    g.add_argument("--max-cost-cents-per-hour", type=float)
+    g.add_argument("--max-cost-cents-per-hour", type=float, help="cap on the whole option's costPerHourCents")
+    g.add_argument("--max-cost-cents-per-gpu-hour", type=float, help="cap on costPerHourCents / gpuCount")
     g.add_argument("--allow-multi-option", action="store_true",
                    help="accept an option whose single shape is smaller than --gpu-count if totalAvailable covers it")
     g.add_argument("--spot-ok", action="store_true", default=False)

@@ -107,6 +107,12 @@ class GrabTests(unittest.TestCase):
     def test_cost_cap(self):
         self.assertFalse(hg.matches(B300_IB, self.args("--max-cost-cents-per-hour", "5000")))
 
+    def test_per_gpu_cost_cap(self):
+        # B300_IB: 9000 cents/h for 16 GPUs = 562.5 cents per GPU-hour
+        self.assertTrue(hg.matches(B300_IB, self.args("--max-cost-cents-per-gpu-hour", "1000")))
+        self.assertFalse(hg.matches({**B300_IB, "costPerHourCents": 16001}, self.args("--max-cost-cents-per-gpu-hour", "1000")))
+        self.assertTrue(hg.matches({**B300_IB, "costPerHourCents": 16000}, self.args("--max-cost-cents-per-gpu-hour", "1000")))
+
     def test_bare_metal_gpu_count_multiple_of_8(self):
         with self.assertRaises(SystemExit):
             hg.parse_args(["grab", "--name", "fx", "--gpu-count", "12"])
