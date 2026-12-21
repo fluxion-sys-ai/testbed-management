@@ -113,6 +113,46 @@ class GrabTests(unittest.TestCase):
         self.assertFalse(hg.matches({**B300_IB, "costPerHourCents": 16001}, self.args("--max-cost-cents-per-gpu-hour", "1000")))
         self.assertTrue(hg.matches({**B300_IB, "costPerHourCents": 16000}, self.args("--max-cost-cents-per-gpu-hour", "1000")))
 
+    def test_invalid_price_rejected_when_capped(self):
+        a = self.args("--max-cost-cents-per-gpu-hour", "1000")
+        no_price = {k: v for k, v in B300_IB.items() if k != "costPerHourCents"}
+        self.assertFalse(hg.matches(no_price, a))
+        for bad in (float("nan"), float("inf"), -1, "900", None, True):
+            self.assertFalse(hg.matches({**B300_IB, "costPerHourCents": bad}, a), bad)
+        self.assertFalse(hg.matches({**B300_IB, "costPerHourCents": -5}, self.args("--max-cost-cents-per-hour", "20000")))
+
+    def _reply(self, reply):
+        Fake.state["options"] = [B300_IB]
+        posts = []
+
+        def fake_create(body):
+            posts.append(body)
+            return reply
+        with mock.patch("hyperbolic_grab.create_rental", fake_create):
+            with self.assertRaises(SystemExit) as cm:
+                hg.cmd_grab(self.args())
+        return posts, cm.exception.code
+
+    def test_null_list_or_idless_success_reply_reconciles_never_reposts(self):
+        for reply in (None, [], [{"rentalId": "x"}], {}, {"rentalId": ""}, {"rentalId": 5}):
+            Fake.state["rentals"] = []
+            posts, code = self._reply(reply)
+            self.assertEqual(len(posts), 1, reply)
+            self.assertEqual(code, 3, reply)
+
+    def test_unusable_reply_adopts_when_label_appears(self):
+        Fake.state["options"] = [B300_IB]
+        posts = []
+
+        def fake_create(body):
+            posts.append(body)
+            Fake.state["rentals"] = [{"rentalId": "late", "label": body["label"], "startedAt": "t",
+                                      "sshEndpoints": [{"host": "h", "port": 22, "user": "ubuntu"}]}]
+            return None
+        with mock.patch("hyperbolic_grab.create_rental", fake_create):
+            hg.cmd_grab(self.args())
+        self.assertEqual(len(posts), 1)
+
     def test_bare_metal_gpu_count_multiple_of_8(self):
         with self.assertRaises(SystemExit):
             hg.parse_args(["grab", "--name", "fx", "--gpu-count", "12"])

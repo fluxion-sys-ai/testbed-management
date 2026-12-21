@@ -33,6 +33,7 @@ Notifications: SLACK_WEBHOOK_URL (optional) gets a message when a rental is crea
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -125,6 +126,15 @@ def notify(message: str) -> None:
 # Matching
 # ---------------------------------------------------------------------------
 
+def valid_cost(opt: dict):
+    """costPerHourCents as a finite number >= 0, or None."""
+    c = opt.get("costPerHourCents")
+    if isinstance(c, bool) or not isinstance(c, (int, float)):
+        return None
+    c = float(c)
+    return c if math.isfinite(c) and c >= 0 else None
+
+
 def is_rdma(opt: dict) -> bool:
     return opt.get("connectionType") == "infiniband" or opt.get("ethernetVariant") == "rocev2"
 
@@ -146,12 +156,16 @@ def matches(opt: dict, a) -> bool:
         return False
     if a.rdma and not is_rdma(opt):
         return False
-    if a.max_cost_cents_per_hour is not None and float(opt.get("costPerHourCents") or 0) > a.max_cost_cents_per_hour:
-        return False
-    if a.max_cost_cents_per_gpu_hour is not None:
-        g = int(opt.get("gpuCount") or 0)
-        if g <= 0 or float(opt.get("costPerHourCents") or 0) / g > a.max_cost_cents_per_gpu_hour:
+    if a.max_cost_cents_per_hour is not None or a.max_cost_cents_per_gpu_hour is not None:
+        cost = valid_cost(opt)
+        if cost is None:            # absent, non-numeric, non-finite or negative price: never spend on it
             return False
+        if a.max_cost_cents_per_hour is not None and cost > a.max_cost_cents_per_hour:
+            return False
+        if a.max_cost_cents_per_gpu_hour is not None:
+            g = opt.get("gpuCount")
+            if not isinstance(g, int) or isinstance(g, bool) or g <= 0 or cost / g > a.max_cost_cents_per_gpu_hour:
+                return False
     if a.spot_ok is False and opt.get("spotOnly"):
         return False
     # Capacity: the option must offer at least the requested GPUs now. totalAvailable is the quantity the API says is
@@ -273,43 +287,54 @@ def cmd_grab(a) -> None:
     while True:
         t0 = time.time()
         n += 1
+        best = None
         try:
             opts = list_options()
             cand = [o for o in opts if matches(o, a)]
             if n == 1 or n % max(1, int(300 / a.poll_interval)) == 0:
                 log(f"poll {n}: {len(opts)} options, {len(cand)} match")
             if cand:
-                best = min(cand, key=lambda o: float(o.get("costPerHourCents") or 0))
-                body["region"] = best.get("region")
-                if best.get("machineType") == "virtual-machine":
-                    body["rentalType"] = "virtual-machine"
-                    body.pop("networkType", None)
-                log(f"match: {describe(best)}")
-                if a.dry_run:
-                    log(f"[dry-run] would POST /v2/on-demand/rentals {json.dumps(body)}")
-                    return
-                try:
-                    r = create_rental(body)
-                except ApiHTTPError as exc:
-                    if 400 <= exc.code < 500:
-                        log(f"create refused ({exc}); keep polling")
-                        r = None
-                    else:
-                        r = resolve_unknown(label, exc)
-                except Exception as exc:  # noqa: BLE001  timeout / dropped connection / bad JSON
-                    r = resolve_unknown(label, exc)
-                if r is not None:
-                    rid = r.get("rentalId")
-                    if not rid:
-                        r = resolve_unknown(label, "reply had no rentalId")
-                        rid = r.get("rentalId")
-                    notify(f"Hyperbolic: rented {label} ({rid}): {describe(best)}. Waiting for it to start.")
-                    ready = wait_ready(rid)
-                    notify(f"Hyperbolic: {summarize(ready)}")
-                    return
-        except Exception as exc:  # noqa: BLE001  polling errors only: nothing was created
+                best = min(cand, key=lambda o: valid_cost(o) if valid_cost(o) is not None else float("inf"))
+        except Exception as exc:  # noqa: BLE001  quote polling only: nothing has been sent yet
             log(f"poll {n} failed (will retry): {exc}")
+        if best is not None:
+            body["region"] = best.get("region")
+            if best.get("machineType") == "virtual-machine":
+                body["rentalType"] = "virtual-machine"
+                body.pop("networkType", None)
+            else:
+                body["rentalType"] = "bare-metal"
+                body["networkType"] = "infiniband"
+            log(f"match: {describe(best)}")
+            if a.dry_run:
+                log(f"[dry-run] would POST /v2/on-demand/rentals {json.dumps(body)}")
+                return
+            r = rent_once(body, label)          # returns a rental dict, None on a definite refusal, or exits
+            if r is not None:
+                rid = r.get("rentalId")
+                notify(f"Hyperbolic: rented {label} ({rid}): {describe(best)}. Waiting for it to start.")
+                ready = wait_ready(rid)
+                notify(f"Hyperbolic: {summarize(ready)}")
+                return
         time.sleep(max(0.0, a.poll_interval - (time.time() - t0)))
+
+
+def rent_once(body: dict, label: str):
+    """POST once. A 4xx is a refusal (None: keep polling). Anything else that is not a dict with a rentalId (5xx,
+    timeout, dropped connection, unparseable JSON, null, a list, an object without rentalId) is an unknown outcome:
+    never POST again; reconcile by label (adopt or exit 3)."""
+    try:
+        r = create_rental(body)
+    except ApiHTTPError as exc:
+        if 400 <= exc.code < 500:
+            log(f"create refused ({exc}); keep polling")
+            return None
+        return resolve_unknown(label, exc)
+    except Exception as exc:  # noqa: BLE001
+        return resolve_unknown(label, exc)
+    if not isinstance(r, dict) or not isinstance(r.get("rentalId"), str) or not r.get("rentalId"):
+        return resolve_unknown(label, f"unusable success reply ({type(r).__name__})")
+    return r
 
 
 def parse_args(argv=None):
